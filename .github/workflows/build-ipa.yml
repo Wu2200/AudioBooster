@@ -8,12 +8,17 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
 
 jobs:
   build:
     name: Build IPA
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout Code
@@ -42,17 +47,6 @@ jobs:
           /tmp/icon_env/bin/pip install --quiet pillow
           /tmp/icon_env/bin/python Scripts/generate_icon.py
           ls -lh AudioBooster/Assets.xcassets/AppIcon.appiconset/
-
-      - name: Commit Converted App Icon
-        if: github.ref == 'refs/heads/main'
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add AudioBooster/Assets.xcassets/AppIcon.appiconset/icon-1024.png
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: persist converted icon-1024.png from user image [skip ci]" || true
-            git push origin main || true
-          fi
 
       - name: Install XcodeGen
         run: |
@@ -87,29 +81,62 @@ jobs:
           zip -qr AudioBooster.ipa Payload
           ls -lh AudioBooster.ipa
 
+      - name: Check Existing IPA Artifact
+        id: check_ipa
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '[.artifacts[] | select(.name == "AudioBooster-ipa" and .expired == false)] | length')
+          echo "exists=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: Upload IPA Artifact
+        id: upload_ipa
+        if: steps.check_ipa.outputs.exists != 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: AudioBooster-ipa
           path: AudioBooster.ipa
           retention-days: 14
+          overwrite: false
 
-      - name: Create Release and Upload IPA
-        if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.1.${{ github.run_number }}
-          name: AudioBooster v1.1.${{ github.run_number }}
-          body: |
-            ## AudioBooster v1.1 发布说明
-            - **应用图标替换升级**：已使用你上传的精美渐变音乐双音符图标（白底微波浪高光立体质感）替换纠正为官方 1024x1024 App 图标
-            - **界面精简与视觉升级**：
-              - 移除了“正在播放”后面的“突破增强模式”多余文字
-              - 移除了音量放大模块中的小火箭 emoji，换为简洁纯文本标签
-              - 预载进度条调浅颜色，层级清晰柔和
-            - **播放体验优化**：
-              - 彻底修复播放到末尾卡死、重播进度条不归零的问题
-              - 优化外部跳转全异步加载，界面操作丝滑不掉帧
-          files: AudioBooster.ipa
+      - name: Claim Winner and Create Release
+        id: release
+        if: github.ref == 'refs/heads/main' && steps.upload_ipa.outcome == 'success'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.1.${{ github.run_number }}"
+          NOTES="## AudioBooster v1.1 发布说明
+          - **应用图标替换升级**：已使用你上传的精美渐变音乐双音符图标（白底微波浪高光立体质感）替换纠正为官方 1024x1024 App 图标
+          - **界面精简与视觉升级**：
+            - 移除了“正在播放”后面的“突破增强模式”多余文字
+            - 移除了音量放大模块中的小火箭 emoji，换为简洁纯文本标签
+            - 预载进度条调浅颜色，层级清晰柔和
+          - **播放体验优化**：
+            - 彻底修复播放到末尾卡死、重播进度条不归零的问题
+            - 优化外部跳转全异步加载，界面操作丝滑不掉帧"
+          if gh release create "$TAG" AudioBooster.ipa --title "AudioBooster $TAG" --notes "$NOTES"; then
+            echo "won=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $TAG already created by another runner; skipping."
+            echo "won=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit Converted App Icon
+        if: github.ref == 'refs/heads/main' && steps.release.outputs.won == 'true'
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add AudioBooster/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: persist converted icon-1024.png from user image [skip ci]" || true
+            git push origin main || true
+          fi
+
+      - name: Cancel Other Runners
+        if: (github.ref == 'refs/heads/main' && steps.release.outputs.won == 'true') || (github.ref != 'refs/heads/main' && steps.upload_ipa.outcome == 'success')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
